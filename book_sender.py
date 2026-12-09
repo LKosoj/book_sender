@@ -130,6 +130,9 @@ FB2_NS = {
 XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 
 DISCOVERY_PORT = 8134  # UDP-поиск CrossPoint: "hello" -> "crosspoint (on <host>);81"
+# Имя для deviceId в /api/status?plugin=…: прошивка отдаёт sha256(секрет
+# устройства ‖ это имя) — стабильный идентификатор конкретной читалки.
+PLUGIN_ID = "book_sender"
 
 
 class Cancelled(Exception):
@@ -1425,7 +1428,10 @@ class Device:
         return request.urlopen(req, timeout=timeout)
 
     def status(self) -> dict:
-        with self._req("GET", "/api/status", timeout=8) as resp:
+        """Статус устройства. Параметр ?plugin= просит прошивку (≥ 2.0.0)
+        добавить deviceId — стабильный идентификатор читалки для профилей;
+        более старые прошивки лишний параметр просто игнорируют."""
+        with self._req("GET", f"/api/status?plugin={PLUGIN_ID}", timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         if not isinstance(data, dict) or "version" not in data:
             raise DeviceError("ответ не похож на CrossPoint /api/status")
@@ -1576,6 +1582,88 @@ def probe_device(host: str):
         return Device(host).status()
     except Exception:
         return None
+
+
+def device_identity(host: str, status: dict | None = None) -> dict:
+    """Стабильный идентификатор читалки — ключ её профиля.
+    Возвращает {"key", "kind", "id", "host", "status"}:
+      id:<deviceId> — sha256(секрет устройства ‖ имя плагина) из /api/status
+                     (прошивка ≥ 2.0.0; живёт до сброса NVS);
+      sn:<serial>   — серийник из eFuse, если deviceId недоступен;
+      ip:<адрес>    — устойчивого идентификатора нет: профиль привязан к IP
+                     и не переживёт его смену."""
+    st = status if status is not None else Device(host).status()
+    host = host.strip()
+    did = st.get("deviceId")
+    if isinstance(did, str) and len(did) == 64:
+        return {"key": "id:" + did, "kind": "deviceid", "id": did,
+                "host": host, "status": st}
+    sn = st.get("serial")
+    if isinstance(sn, str) and sn.strip() and sn.strip().lower() != "not found":
+        return {"key": "sn:" + sn.strip(), "kind": "serial", "id": sn.strip(),
+                "host": host, "status": st}
+    addr = Device(host).base.split("://", 1)[-1]
+    return {"key": "ip:" + addr, "kind": "ip", "id": addr,
+            "host": host, "status": st}
+
+
+def default_profile_name(ident: dict) -> str:
+    """Имя профиля по умолчанию: «X4 v2.0.0 · 192.168.1.50»."""
+    st = ident.get("status") or {}
+    name = " ".join(x for x in (
+        st.get("device") or "", f"v{st['version']}" if st.get("version") else ""
+    ) if x)
+    return f"{name} · {ident['host']}" if name else ident["host"]
+
+
+class DeviceProfiles:
+    """Профили читалок в настройках: у каждой — свой список исключений,
+    папка назначения и режим перезаписи. settings["devices"] = {ключ: {...}},
+    settings["current_device"] — ключ выбранной. Ключ — из device_identity."""
+
+    def __init__(self, settings: dict):
+        self.s = settings
+        self.devices = self.s.setdefault("devices", {})
+
+    def current_key(self):
+        key = self.s.get("current_device")
+        return key if key in self.devices else None
+
+    def current(self):
+        """Профиль выбранной читалки или None, пока ни одна не подключалась."""
+        return self.devices.get(self.current_key())
+
+    def match(self, ident: dict, legacy: dict | None = None):
+        """Профиль опознанной читалки -> (ключ, профиль, создан_ли).
+        Незнакомой читалке создаётся профиль; legacy — настройки «до
+        профилей», которые наследует ТОЛЬКО первая подключившаяся."""
+        dev = self.devices.get(ident["key"])
+        if dev is None:
+            # настройки «до профилей» наследует ТОЛЬКО первая читалка,
+            # сколько бы профилей ни создавал вызывающий
+            legacy = (legacy or {}) if not self.devices else {}
+            dev = {
+                "name": default_profile_name(ident),
+                "kind": ident["kind"],
+                "host": ident["host"],
+                "model": (ident.get("status") or {}).get("device", ""),
+                "version": (ident.get("status") or {}).get("version", ""),
+                "dest": legacy.get("dest", "/Books"),
+                "replace": bool(legacy.get("replace", False)),
+                "excluded": list(legacy.get("excluded", [])),
+            }
+            self.devices[ident["key"]] = dev
+            created = True
+        else:
+            created = False
+        dev["host"] = ident["host"]
+        self.s["current_device"] = ident["key"]
+        return ident["key"], dev, created
+
+    def excluded(self, key=None) -> set:
+        """Исключения профиля (текущего, если ключ не задан): имена в lower."""
+        dev = self.devices.get(key) if key is not None else self.current()
+        return {n.lower() for n in (dev or {}).get("excluded", [])}
 
 
 # -------------------------------------------------------------------- поиск
@@ -1746,6 +1834,33 @@ def _fb2_device_name(meta: dict, fallback_stem: str) -> str:
     return sanitize_filename(title) + ".epub"
 
 
+def check_presence(expect_key=None, host=""):
+    """Поиск «своей» читалки для фонового опроса присутствия.
+    Возвращает (ident, other): ident — опознанная своя читалка (или любая,
+    если expect_key is None — читалки ещё не зарегистрированы); other —
+    чужая читалка, обнаруженная в сети, когда своя не отвечает.
+    Сначала опрашивается известный адрес, затем дешёвый UDP-поиск (ловит
+    смену IP). Подсунуть другую читалку вместо своей не может."""
+    other = None
+    if host:
+        st = probe_device(host)
+        if st:
+            ident = device_identity(host, st)
+            if expect_key is None or ident["key"] == expect_key:
+                return ident, None
+            other = ident  # по этому адресу теперь отвечает другая читалка
+    for ip in udp_discover(timeout=0.8):
+        st = probe_device(ip)
+        if not st:
+            continue
+        ident = device_identity(ip, st)
+        if expect_key is None or ident["key"] == expect_key:
+            return ident, None
+        if other is None:
+            other = ident
+    return None, other
+
+
 def expected_device_names(path: Path) -> list:
     """Имена, под которыми книга уйдёт на читалку (для синхронизации
     браузера устройства с локальным каталогом). 7z/rar не разбираем."""
@@ -1901,13 +2016,17 @@ def convert_all(files, stage: Path, tools, log, stop=None, on_file=None,
     return tasks, skipped, errors, page_tasks
 
 
-def wait_for_device(host, log, stop=None, interval=5, timeout=0, on_attempt=None):
+def wait_for_device(host, log, stop=None, interval=5, timeout=0, on_attempt=None,
+                    expect_key=None):
     """Фаза 2: ждём появления читалки, повторяя поиск каждые interval секунд.
     timeout=0 — ждать бесконечно (пока не найдём или не нажмут «Стоп»).
     Если заданный host молчит, периодически делаем полный поиск — IP мог
-    смениться по DHCP. Возвращает (ip, status_dict)."""
+    смениться по DHCP. Возвращает (ip, status_dict).
+    expect_key — ключ профиля «своей» читалки: тогда подходит только она
+    (пусть и по новому адресу), а чужая не подставляется даже молча."""
     t0 = time.monotonic()
     attempt = 0
+    warned = set()
     while True:
         if stop is not None and stop.is_set():
             raise Cancelled()
@@ -1916,18 +2035,33 @@ def wait_for_device(host, log, stop=None, interval=5, timeout=0, on_attempt=None
             on_attempt(attempt)
         if host:
             st = probe_device(host)
-            if st:
+            if st and (expect_key is None
+                       or device_identity(host, st)["key"] == expect_key):
                 return host, st
+            if st and "addr" not in warned:
+                warned.add("addr")
+                log(t("log.other_reader_at_host", host=host))
             if attempt % 3 == 0:
                 found = find_devices(log=log, stop=stop, verbose=False)
-                if found:
+                if found and expect_key is None:
                     ip, st = found[0]
                     if ip != host:
                         log(t("log.device_other_ip", ip=ip))
                     return ip, st
+                if found:
+                    for ip, st in found:
+                        if device_identity(ip, st)["key"] == expect_key:
+                            log(t("log.device_other_ip", ip=ip))
+                            return ip, st
+                    if "others" not in warned:
+                        warned.add("others")
+                        log(t("log.other_reader_waiting", n=len(found)))
             log(t("log.device_no_answer", host=host, n=attempt, interval=interval))
         else:
             found = find_devices(log=log, stop=stop, verbose=(attempt == 1))
+            if found and expect_key is not None:
+                found = [(ip, st) for ip, st in found
+                         if device_identity(ip, st)["key"] == expect_key]
             if found:
                 return found[0]
             log(t("log.reader_not_found", n=attempt, interval=interval))
@@ -1994,13 +2128,18 @@ def run_batch(files, host, dest, replace_existing, tools, log, stop=None,
               on_file=None, on_progress=None, wait_timeout=0,
               on_device=None, on_waiting=None, by_author=True, optimize=True,
               formats=None, xtc_font_pt=None, ascii_symbols=False,
-              excluded=None):
+              excluded=None, device_key=None, excluded_resolver=None,
+              on_identified=None):
     """Конвертация сразу -> оптимизация -> XTC по выбору -> ожидание -> отправка.
     on_file(index, status_text, tag) — для GUI; wait_timeout=0 — ждать вечно.
     by_author: раскладывать по папкам авторов (как плагин organize-by-author).
     optimize: защитный CSS, удаление шрифтов, картинки (если есть Pillow).
     formats: список форматов по файлам ("epub"/"xtc"/"xtch"), по умолчанию epub.
-    excluded: имена (lower), удалённые с читалки, — повторно не отправляются."""
+    excluded: имена (lower), удалённые с читалки, — повторно не отправляются.
+    device_key: ключ профиля «своей» читалки — ждём именно её.
+    excluded_resolver(ident) -> set: исключения профиля опознанной читалки
+    (вызывается в потоке батча после подключения и заменяет excluded).
+    on_identified(ident): вызывается после опознания читалки."""
     sent = skipped = errors = 0
     stage = Path(tempfile.mkdtemp(prefix="booksender_stage_"))
     try:
@@ -2194,7 +2333,12 @@ def run_batch(files, host, dest, replace_existing, tools, log, stop=None,
 
         # Фаза 2: ждём читалку (периодический поиск, пока не появится)
         host, st = wait_for_device(host, log, stop, timeout=wait_timeout,
-                                   on_attempt=on_waiting)
+                                   on_attempt=on_waiting, expect_key=device_key)
+        ident = device_identity(host, st)
+        if excluded_resolver is not None:
+            excluded = set(excluded_resolver(ident) or set())
+        if on_identified:
+            on_identified(ident)
         log(t("log.device_info", device=st.get('device', '?'),
               family=st.get('firmwareFamily', 'crosspoint'),
               version=st.get('version', '?'), mode=st.get('mode', '?'), host=host))
@@ -2300,7 +2444,7 @@ def run_batch(files, host, dest, replace_existing, tools, log, stop=None,
 
 def run_gui():
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
 
     tools = detect_tools()
 
@@ -2342,8 +2486,14 @@ def run_gui():
             self.browser = None
             self.device_online = False
             self._presence_busy = False
+            self._other_notified = None   # о чужой читалке пишем в лог один раз
+            self._shown_key = None        # профиль, отражённый в полях окна
+            self._shown_host = None
             self.settings = self.load_settings()
+            self._profile_lock = threading.RLock()
+            self.P = DeviceProfiles(self.settings)
             set_language(self.settings.get("language", "auto"))
+            self._legacy = self._legacy_profile()
             root.title(t("app.title", app=APP_NAME))
             root.geometry("980x680")
             root.minsize(820, 540)
@@ -2367,14 +2517,12 @@ def run_gui():
             self.update_font_visibility()
             if self.folder_var.get() and Path(self.folder_var.get()).expanduser().is_dir():
                 self.scan_files()
-            host0 = self.host_var.get().strip()
-            if host0:
-                # читалка могла быть в сети ещё до запуска — покажем кнопку браузера
-                def probe():
-                    self.q.put(("online", probe_device(host0) is not None))
-                threading.Thread(target=probe, daemon=True).start()
             root.after(5000, self.poll_folder)
-            root.after(5000, self.poll_device)
+            self._refresh_profile_box()
+            self._set_device_label()
+            # читалка могла быть в сети ещё до запуска: проверяем сразу,
+            # дальше — каждые 5 с
+            self.poll_device()
 
         # ---- ui
         def build_ui(self):
@@ -2392,21 +2540,32 @@ def run_gui():
             ttk.Checkbutton(top, text=t("gui.recursive"),
                             variable=self.recursive_var).grid(row=0, column=3, sticky="w")
 
+            cur = self.P.current() or self._legacy
             ttk.Label(top, text=t("gui.device")).grid(row=1, column=0, sticky="w")
-            self.host_var = tk.StringVar(value=self.settings.get("host", ""))
+            self.host_var = tk.StringVar(value=cur.get("host", ""))
             ttk.Entry(top, textvariable=self.host_var).grid(
                 row=1, column=1, sticky="ew", padx=4)
             self.find_btn = ttk.Button(top, text=t("gui.find"), command=self.find_device)
             self.find_btn.grid(row=1, column=2)
+            # профиль читалки: у каждой — свои исключения, папка и режим
+            self.profile_var = tk.StringVar()
+            self.profile_box = ttk.Combobox(top, textvariable=self.profile_var,
+                                            state="readonly", width=22)
+            self.profile_box.grid(row=1, column=3, sticky="w")
+            self.profile_box.bind("<<ComboboxSelected>>", self.on_profile_pick)
+            ttk.Button(top, text="✎", width=3,
+                       command=self.rename_profile).grid(row=1, column=4)
             self.device_lbl = ttk.Label(top, text=t("gui.not_connected"), foreground="#666")
-            self.device_lbl.grid(row=1, column=3, sticky="w")
+            self.device_lbl.grid(row=1, column=5, sticky="w")
+            self._shown_host = cur.get("host", "")
 
             ttk.Label(top, text=t("gui.dest")).grid(row=2, column=0, sticky="w")
-            self.dest_var = tk.StringVar(value=self.settings.get("dest", "/Books"))
+            self.dest_var = tk.StringVar(value=cur.get("dest", "/Books"))
             ttk.Entry(top, textvariable=self.dest_var).grid(
                 row=2, column=1, sticky="ew", padx=4)
             self.mode_var = tk.StringVar(
-                value=self.settings.get("mode", t("gui.mode_skip")))
+                value=(t("gui.mode_replace") if cur.get("replace")
+                       else t("gui.mode_skip")))
             ttk.Combobox(top, textvariable=self.mode_var, state="readonly", width=26,
                          values=[t("gui.mode_skip"), t("gui.mode_replace")]).grid(
                 row=2, column=2, columnspan=2, sticky="w")
@@ -2541,21 +2700,208 @@ def run_gui():
 
         def save_settings(self):
             try:
-                SETTINGS_FILE.write_text(json.dumps({
-                    "folder": self.folder_var.get(),
-                    "host": self.host_var.get(),
-                    "dest": self.dest_var.get(),
-                    "mode": self.mode_var.get(),
-                    "recursive": self.recursive_var.get(),
-                    "by_author": self.by_author_var.get(),
-                    "optimize": self.optimize_var.get(),
-                    "ascii_symbols": self.ascii_var.get(),
-                    "xtc_font_pt": self.xtc_font_pt_var.get(),
-                    "language": self.settings.get("language", "auto"),
-                    "device_excluded": self.settings.get("device_excluded", []),
-                }, ensure_ascii=False, indent=2), "utf-8")
+                cur = self.P.current() or self._legacy
+                # поля адреса/папки/режима — это редактор активного профиля
+                cur["host"] = self.host_var.get().strip()
+                cur["dest"] = self.dest_var.get()
+                cur["replace"] = self.mode_var.get() == t("gui.mode_replace")
+                with self._profile_lock:
+                    data = {
+                        "folder": self.folder_var.get(),
+                        "host": cur.get("host", ""),
+                        "dest": cur.get("dest", "/Books"),
+                        "mode": self.mode_var.get(),
+                        "recursive": self.recursive_var.get(),
+                        "by_author": self.by_author_var.get(),
+                        "optimize": self.optimize_var.get(),
+                        "ascii_symbols": self.ascii_var.get(),
+                        "xtc_font_pt": self.xtc_font_pt_var.get(),
+                        "language": self.settings.get("language", "auto"),
+                        # зеркало активного профиля — для старых версий BookSender
+                        "device_excluded": list(cur.get("excluded", [])),
+                    }
+                    if self.P.devices:
+                        data["devices"] = self.P.devices
+                        data["current_device"] = self.settings.get("current_device", "")
+                SETTINGS_FILE.write_text(json.dumps(
+                    data, ensure_ascii=False, indent=2), "utf-8")
             except Exception:
                 pass
+
+        # ---- профили читалок
+        def _legacy_profile(self):
+            """Настройки «до профилей»: их наследует первая подключившаяся
+            читалка, пока ни одного профиля не создано."""
+            return {
+                "host": self.settings.get("host", ""),
+                "dest": self.settings.get("dest", "/Books"),
+                "replace": self.settings.get("mode") == t("gui.mode_replace"),
+                "excluded": list(self.settings.get("device_excluded", [])),
+            }
+
+        def _state(self):
+            """Активный профиль: читалки или, пока ни одна не подключалась,
+            наследуемые настройки. Здесь лежат исключения/папка/режим."""
+            return self.P.current() or self._legacy
+
+        def _match_identity(self, ident):
+            """Профиль опознанной читалки -> (ключ, профиль, создан_ли).
+            Потокобезопасно: вызывается и из потока батча."""
+            with self._profile_lock:
+                legacy = None
+                if not self.P.devices:
+                    legacy = {"dest": self._legacy.get("dest", "/Books"),
+                              "replace": bool(self._legacy.get("replace")),
+                              "excluded": list(self._legacy.get("excluded", []))}
+                return self.P.match(ident, legacy)
+
+        def _sync_profile_ui(self, key):
+            """Подтянуть окно под профиль читалки (только главный поток).
+            При смене читалки поля адреса/папки/режима переключаются на её
+            профиль; у той же читалки обновляется только изменившийся адрес —
+            то, что пользователь успел набрать, не затирается."""
+            with self._profile_lock:
+                dev = self.P.devices.get(key)
+            if dev is None:
+                return
+            switched = key != self._shown_key
+            host = dev.get("host", "")
+            host_changed = not switched and host != self._shown_host
+            if switched:
+                # другая читалка: пока фоновый опрос не подтвердит, считаем её
+                # недоступной (кнопка браузера скрыта)
+                self.set_device_online(False)
+                self._shown_key = key
+                self.host_var.set(host)
+                self.dest_var.set(dev.get("dest", "/Books"))
+                self.mode_var.set(t("gui.mode_replace") if dev.get("replace")
+                                  else t("gui.mode_skip"))
+                if (self.browser is not None and not self.browser.closed
+                        and self.browser.key != key):
+                    self.browser.close()  # окно принадлежало другой читалке
+            elif host != self._shown_host:
+                if self.host_var.get().strip() == self._shown_host:
+                    self.host_var.set(host)  # у своей читалки сменился IP
+                if (self.browser is not None and not self.browser.closed
+                        and self.browser.key == key):
+                    self.browser.host = host
+            self._shown_host = host
+            self._refresh_profile_box()
+            self._set_device_label()
+            self._mark_excluded_rows()
+            if switched or host_changed:
+                self.save_settings_quiet()
+
+        def _adopt(self, ident):
+            """Опознанная читалка онлайн: её профиль становится текущим
+            (незнакомой — создаётся с наследованием настроек «до профилей»)."""
+            key, dev, created = self._match_identity(ident)
+            if created:
+                self.log(t("log.profile_new", name=dev.get("name", "")))
+                if dev.get("kind") == "ip":
+                    self.log(t("log.profile_by_ip"))
+            elif key != self._shown_key:
+                self.log(t("log.profile_switch", name=dev.get("name", ""),
+                           ip=ident["host"]))
+            self._sync_profile_ui(key)
+            self.set_device_online(True)
+            self._set_device_label()
+            self._other_notified = None
+            return key
+
+        def _refresh_profile_box(self):
+            """Список профилей в комбобоксе; выбран — профиль текущей читалки."""
+            with self._profile_lock:
+                items = list(self.P.devices.items())
+                cur = self.P.current_key()
+            self._profile_keys = [k for k, _ in items]
+            self.profile_box.configure(values=[
+                d.get("name") or d.get("host", "") for _k, d in items])
+            if cur in self._profile_keys:
+                self.profile_box.current(self._profile_keys.index(cur))
+            else:
+                self.profile_var.set(t("gui.profile_none"))
+
+        def _set_device_label(self):
+            dev = self.P.current()
+            if not dev:
+                self.device_lbl.configure(text=t("gui.not_connected"),
+                                          foreground="#666")
+            elif self.device_online:
+                self.device_lbl.configure(text=f"● {dev.get('name', '')}",
+                                          foreground="#0a7d32")
+            else:
+                self.device_lbl.configure(
+                    text=f"○ {dev.get('name', '')} — {t('gui.not_connected')}",
+                    foreground="#666")
+
+        def on_profile_pick(self, event=None):
+            idx = self.profile_box.current()
+            if not (0 <= idx < len(getattr(self, "_profile_keys", []))):
+                return
+            key = self._profile_keys[idx]
+            if key == self.P.current_key():
+                return
+            with self._profile_lock:
+                self.settings["current_device"] = key
+                picked = self.P.devices.get(key) or {}
+            self.log(t("log.profile_switch", name=picked.get("name", ""),
+                       ip=picked.get("host", "")))
+            self._sync_profile_ui(key)
+
+        def rename_profile(self):
+            key = self.P.current_key()
+            if key is None:
+                self.log(t("log.profile_none_yet"))
+                return
+            with self._profile_lock:
+                dev = self.P.devices.get(key) or {}
+            name = simpledialog.askstring(
+                t("dlg.profile_name"), t("dlg.profile_name_prompt"),
+                initialvalue=dev.get("name", ""), parent=self.root)
+            if name and name.strip():
+                with self._profile_lock:
+                    dev["name"] = name.strip()
+                self._refresh_profile_box()
+                self._set_device_label()
+                self.save_settings()
+
+        def _pick_device(self, idents):
+            """В сети несколько читалок: диалог выбора (None — отмена)."""
+            cur = self.P.current_key()
+            idents = sorted(idents, key=lambda i: (
+                i["key"] != cur, i["key"] not in self.P.devices))
+            win = tk.Toplevel(self.root)
+            win.title(t("dlg.choose_reader_title"))
+            win.transient(self.root)
+            win.grab_set()
+            ttk.Label(win, text=t("dlg.choose_reader"), padding=8).pack(anchor="w")
+            lb = tk.Listbox(win, width=54, height=min(8, len(idents)))
+            lb.pack(padx=10, pady=(0, 8))
+            for ident in idents:
+                dev = self.P.devices.get(ident["key"])
+                lb.insert("end", "{} — {}".format(
+                    dev["name"] if dev else t("gui.profile_new"), ident["host"]))
+            lb.selection_set(0)
+            lb.focus_set()
+            result = {}
+
+            def ok(_event=None):
+                sel = lb.curselection()
+                if sel:
+                    result["pick"] = idents[sel[0]]
+                win.destroy()
+
+            btns = ttk.Frame(win)
+            btns.pack(pady=(0, 8))
+            ttk.Button(btns, text=t("gui.connect"), command=ok).pack(
+                side="left", padx=4)
+            ttk.Button(btns, text=t("gui.cancel"), command=win.destroy).pack(
+                side="left", padx=4)
+            win.bind("<Return>", ok)
+            win.bind("<Escape>", lambda _e: win.destroy())
+            win.wait_window()
+            return result.get("pick")
 
         def choose_folder(self):
             d = filedialog.askdirectory(title=t("gui.folder_dialog"))
@@ -2615,6 +2961,8 @@ def run_gui():
                 self.progress.configure(maximum=max(1, len(self.files)), value=0)
             self.update_font_visibility()
             self._mark_excluded_rows()
+            self._refresh_profile_box()
+            self._set_device_label()
 
         def set_busy(self, busy):
             self.busy = busy
@@ -2642,7 +2990,7 @@ def run_gui():
 
         # ---- исключения: удалённое с читалки не отправляется повторно
         def excluded_set(self):
-            return {n.lower() for n in self.settings.get("device_excluded", [])}
+            return {n.lower() for n in self._state().get("excluded", [])}
 
         def _row_excluded(self, path):
             names = {n.lower() for n in expected_device_names(path)}
@@ -2688,7 +3036,8 @@ def run_gui():
                 return
             excl = self.excluded_set()
             excl = excl | names if flag else excl - names
-            self.settings["device_excluded"] = sorted(excl)
+            with self._profile_lock:
+                self._state()["excluded"] = sorted(excl)
             self.save_settings()
             self._mark_excluded_rows()
             self.log(t("log.excluded_added" if flag else "log.excluded_removed",
@@ -2703,13 +3052,13 @@ def run_gui():
                 try:
                     found = find_devices(log=self.log, stop=self.stop_event)
                     if found:
-                        ip, st = found[0]
-                        self.q.put(("found", ip, st))
-                        for ip2, st2 in found[1:]:
-                            self.log(t("log.also_found", ip=ip2, version=st2.get('version')))
+                        # опознаём каждую читалку (deviceId) — по этому решаем,
+                        # чей это профиль; выбор нескольких — в главном потоке
+                        self.q.put(("devices", [device_identity(ip, st)
+                                                for ip, st in found]))
                     else:
                         self.log(t("log.not_found_gui"))
-                        self.q.put(("online", False))
+                        self.q.put(("presence", None, None))
                 except Cancelled:
                     self.log(t("log.search_stopped"))
                 except Exception as e:
@@ -2768,26 +3117,32 @@ def run_gui():
             finally:
                 self.root.after(5000, self.poll_folder)
 
+        def _presence_host(self):
+            """Адрес, по которому фоновый опрос ждёт читалку: из профиля
+            (в поле в это время могли набивать другое), а пока профилей
+            нет — из поля."""
+            if self.P.current_key():
+                return (self.P.current() or {}).get("host", "")
+            return self.host_var.get().strip()
+
         def poll_device(self):
             """Фоновая проверка присутствия читалки в сети каждые 5 с:
-            известный адрес + дешёвый UDP-поиск (ловит смену IP).
-            Кнопка браузера появляется/исчезает сама, без «Найти»."""
+            известный адрес + дешёвый UDP-поиск (ловит смену IP). Кнопка
+            браузера появляется/исчезает сама, без «Найти». Ждём именно СВОЮ
+            читалку (ключ профиля): другая в сети не подставляется — о ней
+            только пишется в лог."""
             try:
                 if not self.busy and not self._presence_busy:
                     self._presence_busy = True
-                    host = self.host_var.get().strip()
+                    key = self.P.current_key()
+                    host = self._presence_host()
 
                     def work():
                         try:
-                            st = probe_device(host) if host else None
-                            ip = host if st else None
-                            if st is None:
-                                for ip2 in udp_discover(timeout=0.8):
-                                    st = probe_device(ip2)
-                                    if st:
-                                        ip = ip2
-                                        break
-                            self.q.put(("presence", ip, st))
+                            ident, other = check_presence(key, host)
+                            # адрес прилагаем: «офлайн» по устаревшему адресу
+                            # не должен перекрывать уже найденную читалку
+                            self.q.put(("presence", ident, other, host))
                         finally:
                             self._presence_busy = False
 
@@ -2991,15 +3346,22 @@ def run_gui():
                 self.q.put(("progress", done, total))
 
             def work():
+                def resolver(ident):
+                    # исключения профиля той читалки, что реально подключилась
+                    _key, dev, _created = self._match_identity(ident)
+                    return {n.lower() for n in dev.get("excluded", [])}
+
                 try:
                     run_batch(files, host, dest, replace, tools, self.log,
                               self.stop_event, on_file, on_progress,
-                              on_device=lambda ip, st: self.q.put(("found", ip, st)),
+                              on_identified=lambda ident: self.q.put(("identity", ident)),
                               on_waiting=lambda n: self.q.put(("waiting", n)),
                               by_author=by_author, optimize=optimize,
                               formats=formats, xtc_font_pt=xtc_font_pt,
                               ascii_symbols=ascii_symbols,
-                              excluded=self.excluded_set())
+                              excluded=self.excluded_set(),
+                              device_key=self.P.current_key(),
+                              excluded_resolver=resolver)
                     self.save_settings_quiet()
                 except Cancelled:
                     self.log(t("log.stopped_user"))
@@ -3061,16 +3423,19 @@ def run_gui():
                         self.device_lbl.configure(
                             text=t("status.waiting", n=msg[1]),
                             foreground="#b36b00")
-                    elif kind == "found":
-                        _, ip, st = msg
-                        self.host_var.set(ip)
-                        self.set_device_online(True)
-                        self.device_lbl.configure(
-                            text=f"{st.get('device', '?')} v{st.get('version', '?')}",
-                            foreground="#0a7d32")
-                        self.log(t("log.device_found", ip=ip,
-                                   version=st.get('version', '?'),
-                                   mode=st.get('mode', '?')))
+                    elif kind == "devices":
+                        # «Найти»: одна читалка — берём её, несколько — выбор
+                        _, idents = msg
+                        pick = (idents[0] if len(idents) == 1
+                                else self._pick_device(idents))
+                        if pick is not None:
+                            self._adopt(pick)
+                            self.log(t("log.device_found", ip=pick["host"],
+                                       version=pick["status"].get("version", "?"),
+                                       mode=pick["status"].get("mode", "?")))
+                    elif kind == "identity":
+                        # читалка опознана в потоке батча (после подключения)
+                        self._adopt(msg[1])
                     elif kind == "host":
                         self.host_var.set(msg[1])
                     elif kind == "busy":
@@ -3078,27 +3443,29 @@ def run_gui():
                         if not msg[1] and self.browser is not None \
                                 and not self.browser.closed:
                             self.browser.refresh()  # синхронизация после батча
-                    elif kind == "online":
-                        self.set_device_online(msg[1])
                     elif kind == "presence":
-                        _, ip, st = msg
+                        _, ident, other = msg[:3]
+                        polled_host = msg[3] if len(msg) > 3 else None
+                        if (ident is None and polled_host
+                                and polled_host != self._presence_host()):
+                            continue  # устаревший опрос: адрес читалки уже другой
                         was = self.device_online
-                        if st:
-                            if ip and ip != self.host_var.get().strip():
-                                self.host_var.set(ip)
-                            self.device_lbl.configure(
-                                text=f"{st.get('device', '?')} v{st.get('version', '?')}",
-                                foreground="#0a7d32")
-                            self.set_device_online(True)
+                        if ident is not None:
+                            self._adopt(ident)
                             if not was:
-                                self.log(t("log.presence_online", ip=ip,
-                                           version=st.get("version", "?")))
+                                self.log(t("log.presence_online", ip=ident["host"],
+                                           version=ident["status"].get("version", "?")))
                         else:
-                            self.device_lbl.configure(
-                                text=t("gui.not_connected"), foreground="#666")
                             self.set_device_online(False)
+                            self._set_device_label()
                             if was:
                                 self.log(t("log.presence_offline"))
+                            if (other is not None
+                                    and other["key"] != self._other_notified):
+                                self._other_notified = other["key"]
+                                self.log(t("log.other_reader",
+                                           name=default_profile_name(other),
+                                           ip=other["host"]))
                     elif kind == "save":
                         self.save_settings()
             except queue.Empty:
@@ -3122,6 +3489,7 @@ def run_gui():
         def __init__(self, app):
             self.app = app
             self.host = app.host_var.get().strip()
+            self.key = app.P.current_key()  # чей профиль (исключения) обновлять
             self.dest = app.dest_var.get().strip() or "/Books"
             if not self.dest.startswith("/"):
                 self.dest = "/" + self.dest
@@ -3386,11 +3754,16 @@ def run_gui():
                             self.app.log(t("browser.delete_error", error=err))
                         else:
                             self.app.log(t("browser.deleted", n=len(paths)))
-                            # удалённое с читалки не отправляем повторно;
-                            # снять запрет: правый клик по книге -> «Снова отправлять»
-                            excl = self.app.excluded_set()
-                            excl |= {p.rsplit("/", 1)[-1].lower() for p in paths}
-                            self.app.settings["device_excluded"] = sorted(excl)
+                            # удалённое с читалки не отправляем повторно —
+                            # в исключения ЕЁ профиля; снять запрет: правый
+                            # клик по книге -> «Снова отправлять»
+                            names = {p.rsplit("/", 1)[-1].lower() for p in paths}
+                            with self.app._profile_lock:
+                                st = ((self.app.P.devices.get(self.key)
+                                       if self.key else None)
+                                      or self.app._legacy)
+                                st["excluded"] = sorted(
+                                    {n.lower() for n in st.get("excluded", [])} | names)
                             self.app.save_settings_quiet()
                             self.app.log(t("log.excluded_hint", n=len(paths)))
                             self.app._mark_excluded_rows()
@@ -3485,11 +3858,26 @@ def main():
     log(t("cli.files_count", n=len(files)))
     host = args.host or ""
     dest = args.dest if args.dest.startswith("/") else "/" + args.dest
+    # профили читалок: исключения берутся у профиля той, что подключилась
     try:
-        excluded = set(json.loads(SETTINGS_FILE.read_text("utf-8"))
-                       .get("device_excluded", []))
+        settings = json.loads(SETTINGS_FILE.read_text("utf-8"))
+        if not isinstance(settings, dict):
+            settings = {}
     except Exception:
-        excluded = set()
+        settings = {}
+    profiles = DeviceProfiles(settings)
+    identified = []  # отмечается, если читалка опознана (профиль создан/выбран)
+
+    def resolver(ident):
+        identified.append(True)
+        legacy = (None if profiles.devices else {
+            "dest": dest, "replace": args.replace,
+            "excluded": settings.get("device_excluded", [])})
+        key, dev, created = profiles.match(ident, legacy)
+        log(t("cli.profile_new", name=dev["name"]) if created
+            else t("cli.profile", name=dev.get("name", "")))
+        return profiles.excluded(key)
+
     try:
         _, _, errors = run_batch(files, host, dest, args.replace, tools, log,
                                  wait_timeout=args.wait_timeout,
@@ -3498,13 +3886,24 @@ def main():
                                  formats=[args.format] * len(files),
                                  xtc_font_pt=args.xtc_font_pt,
                                  ascii_symbols=args.ascii_symbols,
-                                 excluded=excluded)
+                                 excluded=set(settings.get("device_excluded", [])),
+                                 excluded_resolver=resolver)
     except KeyboardInterrupt:
         log(t("cli.interrupted"))
         return 130
     except (DeviceError, error.URLError, OSError) as e:
         log(t("cli.device_error", error=e))
         return 1
+    finally:
+        if identified:
+            # профили общие для GUI и CLI — сохраняем; плоская копия
+            # исключений (для старых версий) — последней подключившейся
+            settings["device_excluded"] = sorted(profiles.excluded())
+            try:
+                SETTINGS_FILE.write_text(json.dumps(
+                    settings, ensure_ascii=False, indent=2), "utf-8")
+            except OSError:
+                pass
     return 1 if errors else 0
 
 

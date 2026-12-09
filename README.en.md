@@ -99,6 +99,26 @@ by default), including subfolders, with sizes:
 The list refreshes via the "Refresh" button and automatically after each send;
 the "local" marks are recomputed whenever the local catalog changes.
 
+### Several readers
+
+Several readers can be used with one computer: each gets **its own profile**
+(its own exclusion list, destination folder and skip/overwrite mode). A reader
+is identified by the device's stable ID (`deviceId` from the firmware), so the
+profile survives IP changes.
+
+- Pick the profile in the list **next to the Find button**; the **✎** button
+  gives a reader a name ("Mine", "Wife's") to tell identical models apart.
+- If Find discovers several readers, a selection dialog appears. An unknown
+  reader gets a new empty profile; the pre-profile settings go only to the
+  first reader that connects.
+- A book deleted from one reader is **not blocked for another** — each
+  profile has its own exclusions.
+- If your reader is off while another one is on the network, the app **never
+  switches to it silently**: a notice is written to the log, and connecting
+  is done via Find.
+- If a reader has no stable ID (older firmware), its profile is tied to the
+  IP address — this is noted in the log when the profile is created.
+
 ### CLI (for automation)
 
 ```bash

@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -103,10 +104,15 @@ class MockHandler(BaseHTTPRequestHandler):
         u = parse.urlparse(self.path)
         q = parse.parse_qs(u.query)
         if u.path == "/api/status":
-            self._json(200, {
+            st = {
                 "version": "1.3.0-mock", "firmwareFamily": "crosspoint",
                 "device": "X4", "mode": "STA", "ip": "127.0.0.1",
-            })
+                "serial": getattr(self, "serial", "Not found"),
+            }
+            # как прошивка ≥ 2.0.0: ?plugin=<имя> добавляет стабильный deviceId
+            if q.get("plugin") and getattr(self, "device_id", None):
+                st["deviceId"] = self.device_id
+            self._json(200, st)
         elif u.path == "/api/files":
             d = self._dir(q.get("path", ["/"])[0])
             if not d.is_dir():
@@ -191,9 +197,12 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send(404, b"not found")
 
 
-def make_mock(storage: Path, port=0, v2=False):
+def make_mock(storage: Path, port=0, v2=False, device_id=None, serial="Not found"):
+    """Mock-читалка. device_id — «deviceId» прошивки (профиль привязан к нему),
+    serial — серийник из eFuse (фолбэк, когда deviceId нет)."""
     handler = type("H", (MockHandler,), {
-        "storage": storage, "v2_empty_missing": v2})
+        "storage": storage, "v2_empty_missing": v2,
+        "device_id": device_id, "serial": serial})
     srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
@@ -726,6 +735,77 @@ def main():
         assert (storage / "Excl" / "note.epub").is_file()
         print("исключения: удалённое не шлётся повторно, запрет снимается — ОК")
 
+        # 2j) профили читалок: опознание по deviceId, у каждой — свои исключения
+        id_ip = bs.device_identity(host, bs.Device(host).status())
+        assert id_ip["kind"] == "ip" and id_ip["key"] == "ip:" + host, id_ip
+        sd_a, sd_b, sd_c = tmp / "sd_a", tmp / "sd_b", tmp / "sd_c"
+        for d in (sd_a, sd_b, sd_c):
+            d.mkdir()
+        srv_a, host_a = make_mock(sd_a, device_id="a" * 64)
+        srv_b, host_b = make_mock(sd_b, device_id="b" * 64, serial="SN-0042")
+        ka, kb = bs.device_identity(host_a)["key"], bs.device_identity(host_b)["key"]
+        assert ka == "id:" + "a" * 64 and kb == "id:" + "b" * 64
+        srv_c, host_c = make_mock(sd_c, serial="SN-0007")  # нет deviceId -> серийник
+        assert bs.device_identity(host_c)["key"] == "sn:SN-0007"
+        srv_c.shutdown()
+        # профили: наследуемые настройки достаются только первой читалке
+        settings = {"device_excluded": ["old.epub"], "dest": "/Old", "mode": "x"}
+        P = bs.DeviceProfiles(settings)
+        legacy = {"excluded": ["old.epub"], "dest": "/Old", "replace": True}
+        k1, d1, new1 = P.match(bs.device_identity(host_a), legacy)
+        k2, d2, new2 = P.match(bs.device_identity(host_b), legacy)
+        assert new1 and new2 and (k1, k2) == (ka, kb)
+        assert d1["excluded"] == ["old.epub"] and d1["dest"] == "/Old" and d1["replace"]
+        assert d2["excluded"] == [] and d2["dest"] == "/Books" and not d2["replace"]
+        assert P.current_key() == kb
+        assert P.excluded(k1) == {"old.epub"} and P.excluded(k2) == set()
+        assert P.match(bs.device_identity(host_a), legacy)[2] is False  # тот же профиль
+        assert len(P.devices) == 2 and P.current_key() == ka
+        assert settings["devices"] is P.devices and settings["current_device"] == ka
+        # ждём именно свою читалку: чужая по тому же адресу не подходит
+        logs_w = []
+        try:
+            bs.wait_for_device(host_b, logs_w.append, interval=1, timeout=2, expect_key=ka)
+            raise AssertionError("чужая читалка не должна подходить — ждём свою")
+        except bs.DeviceError:
+            pass
+        assert bs.t("log.other_reader_at_host", host=host_b) in logs_w, logs_w
+        assert bs.wait_for_device(host_a, logs_w.append, interval=1, timeout=5,
+                                  expect_key=ka) == (host_a, bs.probe_device(host_a))
+        # фоновый опрос присутствия: свою находит, чужую не подставляет
+        ident, other = bs.check_presence(ka, host_a)
+        assert ident and ident["key"] == ka and other is None
+        ident, other = bs.check_presence(ka, host_b)
+        assert ident is None and other and other["key"] == kb
+        # батч: исключения профиля той читалки, что подключилась
+        calls = []
+
+        def resolver(ident):
+            calls.append(ident["key"])
+            return P.excluded(ident["key"])
+
+        logs_pa = []
+        s, _k, e = bs.run_batch([fixtures / "note.txt"], host_a, "/Books", False, tools,
+                                logs_pa.append, device_key=ka, excluded_resolver=resolver)
+        assert s == 1 and e == 0 and calls == [ka], (s, e, calls)
+        assert (sd_a / "Books" / "note.epub").is_file()
+        # на читалке A книгу удалили -> исключение только в профиле A
+        bs.Device(host_a).delete("/Books/note.epub")
+        P.devices[ka]["excluded"] = ["note.epub"]
+        logs_pa2 = []
+        s, k, e = bs.run_batch([fixtures / "note.txt"], host_a, "/Books", False, tools,
+                               logs_pa2.append, device_key=ka, excluded_resolver=resolver)
+        assert s == 0 and k == 1 and e == 0, (s, k, e, logs_pa2)
+        assert not (sd_a / "Books" / "note.epub").exists()
+        # та же книга на читалку B уходит: у B своих исключений нет
+        logs_pb = []
+        s, _k, e = bs.run_batch([fixtures / "note.txt"], host_b, "/Books", False, tools,
+                                logs_pb.append, device_key=kb, excluded_resolver=resolver)
+        assert s == 1 and e == 0 and (sd_b / "Books" / "note.epub").is_file(), (s, e, logs_pb)
+        srv_a.shutdown()
+        srv_b.shutdown()
+        print("профили читалок: deviceId, раздельные исключения, ждём свою — ОК")
+
         # 3) повторный прогон — всё пропущено
         logs2 = []
         sent2, skipped2, errors2 = bs.run_batch(
@@ -884,15 +964,39 @@ def main():
                 "mimetype должен быть починен при обработке"
         print("проверка EPUB: битый пропущен, mimetype починен — ОК")
 
-        # 8) CLI end-to-end
+        # 8) CLI end-to-end (свои настройки во временном файле — не трогаем пользовательские)
+        cli_cfg = tmp / "cli_settings.json"
         r = subprocess.run(
             [sys.executable, str(Path(bs.__file__)), "--cli",
              "--folder", str(fixtures), "--host", host, "--dest", "/CLI"],
             capture_output=True, text=True, timeout=600,
+            env=dict(os.environ, BOOKSENDER_SETTINGS=str(cli_cfg)),
         )
         assert r.returncode == 0, f"CLI exit {r.returncode}\n{r.stdout}\n{r.stderr}"
         assert (storage / "CLI").is_dir() and len(list((storage / "CLI").rglob("*.epub"))) >= 8
         print("CLI — ОК")
+
+        # 8b) CLI + профили: исключение профиля читалки действует и в CLI
+        cli_src = tmp / "cli_src"
+        cli_src.mkdir()
+        (cli_src / "note.txt").write_text("Текст\n", "utf-8")
+        srv_b2, host_b2 = make_mock(sd_b, device_id="b" * 64)  # тот же deviceId = тот же профиль
+        cfg2 = tmp / "cli_settings_b.json"
+        cfg2.write_text(json.dumps({"devices": {kb: {
+            "name": "Вторая читалка", "kind": "deviceid", "host": host_b2,
+            "excluded": ["note.epub"], "dest": "/Books"}}}, ensure_ascii=False), "utf-8")
+        r = subprocess.run(
+            [sys.executable, str(Path(bs.__file__)), "--cli",
+             "--folder", str(cli_src), "--host", host_b2, "--dest", "/CLIP"],
+            capture_output=True, text=True, timeout=300,
+            env=dict(os.environ, BOOKSENDER_SETTINGS=str(cfg2)),
+        )
+        assert r.returncode == 0, f"CLI exit {r.returncode}\n{r.stdout}\n{r.stderr}"
+        assert "Вторая читалка" in r.stdout, r.stdout[-600:]
+        assert not (sd_b / "CLIP" / "note.epub").exists(), \
+            "исключение профиля читалки должно действовать и в CLI"
+        srv_b2.shutdown()
+        print("CLI + профили читалок — ОК")
 
         srv2.shutdown()
         print("\nВСЕ ТЕСТЫ ПРОЙДЕНЫ ✔")
